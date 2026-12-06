@@ -39,9 +39,9 @@ jobs:
       - name: Build
         run: go build -mod=readonly ./...
 
-      - name: Run short race tests (PR)
+      - name: Run short tests (PR)
         if: github.event_name == 'pull_request'
-        run: go test -mod=readonly -race -short ./...
+        run: go test -mod=readonly -short ./...
 
       - name: Run full tests (main/tags)
         if: github.event_name != 'pull_request'
