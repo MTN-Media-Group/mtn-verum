@@ -7,6 +7,7 @@ package verum
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/hex"
 )
 
@@ -81,7 +82,7 @@ func Verify(ctx context.Context, data []byte, mimeType string, expected Payload,
 	if err != nil {
 		return nil, err
 	}
-	if res.PayloadDigest != hex.EncodeToString(want) {
+	if subtle.ConstantTimeCompare([]byte(res.PayloadDigest), []byte(hex.EncodeToString(want))) != 1 {
 		res.Detected = false
 		res.Possible = false
 	}
