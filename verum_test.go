@@ -395,6 +395,15 @@ func TestVerifyMatchesDigest(t *testing.T) {
 	if !det.Detected {
 		t.Fatalf("verify failed despite matching payload: confidence=%v", det.Confidence)
 	}
+	wrongPayload := payload
+	wrongPayload.GenerationID = "other-generation"
+	mismatch, err := Verify(context.Background(), res.Data, "image/png", wrongPayload, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mismatch.Detected || mismatch.Possible {
+		t.Fatalf("verify accepted wrong payload: detected=%v possible=%v", mismatch.Detected, mismatch.Possible)
+	}
 }
 
 func TestVerifyRejectsDuplicateDetectionKeyIDs(t *testing.T) {
