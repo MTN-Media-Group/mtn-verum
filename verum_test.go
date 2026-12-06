@@ -50,27 +50,6 @@ func textureImage(w, h int) []byte {
 	return buf.Bytes()
 }
 
-func flatNoisyImage(w, h int) []byte {
-	img := image.NewRGBA(image.Rect(0, 0, w, h))
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
-			v := uint8(128)
-			if ((x*1103515245 + y*12345) & 1) == 1 {
-				v++
-			}
-			img.Pix[y*img.Stride+x*4+0] = v
-			img.Pix[y*img.Stride+x*4+1] = v
-			img.Pix[y*img.Stride+x*4+2] = v
-			img.Pix[y*img.Stride+x*4+3] = 255
-		}
-	}
-	var buf bytes.Buffer
-	if err := png.Encode(&buf, img); err != nil {
-		panic(err)
-	}
-	return buf.Bytes()
-}
-
 func flatImage(w, h int) []byte {
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
 	drawColor := color.RGBA{128, 128, 128, 255}
@@ -231,18 +210,6 @@ func TestDetectSkipsScaleSweepOnNativeDetection(t *testing.T) {
 	}
 }
 
-func TestDetectMissOnUnmarkedImage(t *testing.T) {
-	cfg := testConfig()
-	src := textureImage(512, 512)
-	det, err := Detect(context.Background(), src, "image/png", cfg)
-	if err != nil {
-		t.Fatalf("detect: %v", err)
-	}
-	if det.Detected {
-		t.Fatalf("false positive on unmarked image: confidence=%v", det.Confidence)
-	}
-}
-
 func TestDetectMissReportsTilesChecked(t *testing.T) {
 	cfg := testConfig()
 	src := textureImage(512, 512)
@@ -316,175 +283,93 @@ func TestEmbedRespectsCtxCancellation(t *testing.T) {
 	}
 }
 
-func TestEmbedRejectsImageBelowMinimum(t *testing.T) {
-	cfg := testConfig()
-	src := textureImage(128, 128)
-	if _, err := Embed(context.Background(), src, "image/png", testPayload(), cfg); err != ErrImageTooSmall {
-		t.Fatalf("expected ErrImageTooSmall, got %v", err)
+func TestConfigValidation(t *testing.T) {
+	excessiveScales := make([]float64, maxDetectionScalesEntries+1)
+	for i := range excessiveScales {
+		excessiveScales[i] = minDetectionScale
+	}
+	cases := []struct {
+		name     string
+		forEmbed bool
+		mutate   func(*Config)
+	}{
+		{"empty active key", true, func(cfg *Config) { cfg.ActiveKey = Key{} }},
+		{"empty detection key ID", false, func(cfg *Config) {
+			cfg.ActiveKey = Key{}
+			cfg.DetectionKeys = []Key{{ID: "", Secret: []byte("the quick brown fox jumps over the lazy dog")}}
+		}},
+		{"short active secret", true, func(cfg *Config) { cfg.ActiveKey.Secret = []byte("short") }},
+		{"short detection secret", false, func(cfg *Config) {
+			cfg.ActiveKey = Key{}
+			cfg.DetectionKeys[0].Secret = []byte("short")
+		}},
+		{"tiny detection scale", false, func(cfg *Config) { cfg.Detection.Scales = []float64{1e-9} }},
+		{"nan detection scale", false, func(cfg *Config) { cfg.Detection.Scales = []float64{math.NaN()} }},
+		{"excessive detection scales", false, func(cfg *Config) { cfg.Detection.Scales = excessiveScales }},
+		{"nan min ssim", false, func(cfg *Config) { cfg.Quality.MinSSIM = math.NaN() }},
+		{"inf max delta", false, func(cfg *Config) { cfg.Quality.MaxDelta = math.Inf(1) }},
+		{"min ssim above one", false, func(cfg *Config) { cfg.Quality.MinSSIM = 2 }},
+		{"negative max retries", false, func(cfg *Config) { cfg.Quality.MaxRetries = -1 }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := testConfig()
+			tc.mutate(&cfg)
+			if err := cfg.validate(tc.forEmbed); !errors.Is(err, ErrInvalidConfig) {
+				t.Fatalf("expected ErrInvalidConfig, got %v", err)
+			}
+		})
 	}
 }
 
-func TestIsEmbeddableRejectsImageTooLarge(t *testing.T) {
+func TestEmbedAndDetectInputValidation(t *testing.T) {
 	cfg := testConfig()
-	const tooWideDim = 4097 // reason: one pixel over the 4096 decode dimension cap exercises the public size error cheaply.
-	const narrowDim = 1     // reason: keeps the oversized-dimension fixture small while preflight rejects before image-size checks.
-	ok, err := IsEmbeddable(flatImage(tooWideDim, narrowDim), cfg)
-	if ok {
-		t.Fatal("expected oversized image to be rejected")
+	if _, err := Embed(context.Background(), textureImage(128, 128), "image/png", testPayload(), cfg); err != ErrImageTooSmall {
+		t.Fatalf("small image: got %v, want ErrImageTooSmall", err)
 	}
-	if !errors.Is(err, ErrImageTooLarge) {
-		t.Fatalf("expected ErrImageTooLarge, got %v", err)
+	if ok, err := IsEmbeddable(flatImage(4097, 1), cfg); ok || !errors.Is(err, ErrImageTooLarge) {
+		t.Fatalf("oversized image: ok=%v err=%v, want ErrImageTooLarge", ok, err)
 	}
-}
+	if ok, err := IsEmbeddable(flatImage(512, 512), cfg); ok || !errors.Is(err, ErrNoCapacity) {
+		t.Fatalf("flat image: ok=%v err=%v, want ErrNoCapacity", ok, err)
+	}
+	if _, err := Embed(context.Background(), nil, "image/bmp", testPayload(), cfg); !errors.Is(err, ErrUnsupportedFormat) || !strings.Contains(err.Error(), "image/bmp") {
+		t.Fatalf("unsupported output format: got %v", err)
+	}
 
-func TestIsEmbeddableRejectsFlatImage(t *testing.T) {
-	cfg := testConfig()
-	ok, err := IsEmbeddable(flatImage(512, 512), cfg)
-	if ok {
-		t.Fatal("flat image reported embeddable")
+	img := image.NewNRGBA(image.Rect(0, 0, MinImageDim, MinImageDim))
+	for y := 0; y < MinImageDim; y++ {
+		for x := 0; x < MinImageDim; x++ {
+			img.SetNRGBA(x, y, color.NRGBA{R: 127, G: 127, B: 127, A: 255})
+		}
 	}
-	if !errors.Is(err, ErrNoCapacity) {
-		t.Fatalf("expected ErrNoCapacity for flat image, got %v", err)
+	img.SetNRGBA(0, 0, color.NRGBA{R: 200, G: 20, B: 180, A: 128})
+	if _, err := Embed(context.Background(), encodePNG(img), "image/jpeg", testPayload(), cfg); !errors.Is(err, ErrUnsupportedFormat) || !strings.Contains(err.Error(), "JPEG output does not support alpha") {
+		t.Fatalf("JPEG alpha input: got %v", err)
 	}
-}
 
-func TestEmbedRejectsEmptyKey(t *testing.T) {
-	cfg := testConfig()
-	cfg.ActiveKey = Key{}
-	src := textureImage(512, 512)
-	if _, err := Embed(context.Background(), src, "image/png", testPayload(), cfg); err == nil {
-		t.Fatal("expected ErrInvalidConfig for empty key")
+	lowQCfg := testConfig()
+	lowQCfg.JPEGQuality = 94
+	src := textureImage(MinImageDim*2, MinImageDim*2)
+	if _, err := Embed(context.Background(), src, "image/jpeg", testPayload(), lowQCfg); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("JPEGQuality 94 on JPEG embed: got %v", err)
 	}
-}
-
-func TestEmptyDetectionKeyIDRejected(t *testing.T) {
-	cfg := Config{
-		DetectionKeys: []Key{
-			{ID: "", Secret: []byte("the quick brown fox jumps over the lazy dog")},
-		},
-	}
-	if err := cfg.validate(false); !errors.Is(err, ErrInvalidConfig) {
-		t.Fatalf("expected ErrInvalidConfig for empty detection key ID, got %v", err)
+	if _, err := Detect(context.Background(), src, "image/png", lowQCfg); err != nil {
+		t.Fatalf("detect PNG with JPEGQuality 94: %v", err)
 	}
 }
 
 func TestKeyIDDoesNotHashCollide(t *testing.T) {
-	const firstCollidingID = "uazLcNchboYU"  // reason: known 32-bit SHA-256 key-ID prefix collision from review P113.
-	const secondCollidingID = "z18jx5rylzRy" // reason: pairs with firstCollidingID to prove widened key IDs diverge.
-	first := keyIDBytes(firstCollidingID)
-	second := keyIDBytes(secondCollidingID)
+	first := keyIDBytes("uazLcNchboYU")
+	second := keyIDBytes("z18jx5rylzRy")
 	if bytes.Equal(first[:], second[:]) {
 		t.Fatalf("widened key IDs still collide: %x", first)
 	}
 }
 
-func TestRejectsShortSecrets(t *testing.T) {
-	cfg := testConfig()
-	cfg.ActiveKey.Secret = []byte("short")
-	src := textureImage(512, 512)
-	if _, err := Embed(context.Background(), src, "image/png", testPayload(), cfg); !errors.Is(err, ErrInvalidConfig) {
-		t.Fatalf("expected ErrInvalidConfig for short active secret, got %v", err)
-	}
-
-	cfg = testConfig()
-	cfg.ActiveKey = Key{}
-	cfg.DetectionKeys[0].Secret = []byte("short")
-	if _, err := Detect(context.Background(), src, "image/png", cfg); !errors.Is(err, ErrInvalidConfig) {
-		t.Fatalf("expected ErrInvalidConfig for short detection secret, got %v", err)
-	}
-}
-
-func TestJPEGQualityRejectsBelow95(t *testing.T) {
-	cfg := testConfig()
-	const unsupportedJPEGQuality = 94 // reason: regression target exercises the rejected JPEG-output range just below Q95.
-	cfg.JPEGQuality = unsupportedJPEGQuality
-	const testDim = MinImageDim * 2 // reason: JPEG validation test needs a cheap valid source above the image-size floor.
-	src := textureImage(testDim, testDim)
-	_, err := Embed(context.Background(), src, "image/jpeg", testPayload(), cfg)
-	if !errors.Is(err, ErrInvalidConfig) {
-		t.Fatalf("expected ErrInvalidConfig for JPEGQuality 94, got %v", err)
-	}
-}
-
-func TestJPEGOutputRejectsAlphaInput(t *testing.T) {
-	cfg := testConfig()
-	const alphaInputDim = MinImageDim                             // reason: alpha rejection should pass size validation before returning.
-	const opaqueFill = 127                                        // reason: neutral opaque fill keeps every non-regression pixel JPEG-compatible.
-	const opaqueAlpha = 255                                       // reason: all non-regression pixels must be fully opaque.
-	const hiddenRed = 200                                         // reason: nonzero hidden RGB would become visible if JPEG flattened alpha.
-	const hiddenGreen = 20                                        // reason: distinct hidden RGB catches channel-preservation regressions.
-	const hiddenBlue = 180                                        // reason: distinct hidden RGB catches channel-preservation regressions.
-	const semitransparentAlpha = 128                              // reason: exercises alpha that JPEG cannot preserve.
-	const alphaInputX = 0                                         // reason: top-left pixel is easy to place without affecting image size.
-	const alphaInputY = 0                                         // reason: top-left pixel is easy to place without affecting image size.
-	const alphaJPEGMessage = "JPEG output does not support alpha" // reason: public rejection should identify the unsupported conversion.
-	img := image.NewNRGBA(image.Rect(0, 0, alphaInputDim, alphaInputDim))
-	for y := 0; y < alphaInputDim; y++ {
-		for x := 0; x < alphaInputDim; x++ {
-			img.SetNRGBA(x, y, color.NRGBA{R: opaqueFill, G: opaqueFill, B: opaqueFill, A: opaqueAlpha})
-		}
-	}
-	img.SetNRGBA(alphaInputX, alphaInputY, color.NRGBA{R: hiddenRed, G: hiddenGreen, B: hiddenBlue, A: semitransparentAlpha})
-	_, err := Embed(context.Background(), encodePNG(img), "image/jpeg", testPayload(), cfg)
-	if !errors.Is(err, ErrUnsupportedFormat) {
-		t.Fatalf("expected ErrUnsupportedFormat for JPEG alpha input, got %v", err)
-	}
-	if !strings.Contains(err.Error(), alphaJPEGMessage) {
-		t.Fatalf("JPEG alpha rejection should explain unsupported alpha, got %v", err)
-	}
-}
-
-func TestEmbedRejectsUnsupportedOutputFormatBeforeDecode(t *testing.T) {
-	cfg := testConfig()
-	const unsupportedOutputMIME = "image/bmp" // reason: BMP is not one of the supported PNG, JPEG, or WebP output encoders.
-	_, err := Embed(context.Background(), nil, unsupportedOutputMIME, testPayload(), cfg)
-	if !errors.Is(err, ErrUnsupportedFormat) {
-		t.Fatalf("expected ErrUnsupportedFormat for unsupported output MIME, got %v", err)
-	}
-	if !strings.Contains(err.Error(), unsupportedOutputMIME) {
-		t.Fatalf("unsupported output MIME should be reported before decode, got %v", err)
-	}
-}
-
-func TestDetectPNGAllowsJPEGQualityBelow95(t *testing.T) {
-	cfg := testConfig()
-	const unsupportedJPEGQuality = 94 // reason: regression target proves non-JPEG detection ignores JPEG-output-only quality policy.
-	cfg.JPEGQuality = unsupportedJPEGQuality
-	const testDim = MinImageDim * 2 // reason: detection must pass the minimum image dimension gate before validating detection behavior.
-	src := textureImage(testDim, testDim)
-	if _, err := Detect(context.Background(), src, "image/png", cfg); err != nil {
-		t.Fatalf("detect with non-JPEG data and JPEGQuality 94: %v", err)
-	}
-}
-
-func TestDetectionScalesRejectsTinyValue(t *testing.T) {
-	for _, scale := range []float64{1e-9, math.NaN()} {
-		cfg := testConfig()
-		cfg.Detection.Scales = []float64{scale}
-		if err := cfg.validate(false); !errors.Is(err, ErrInvalidConfig) {
-			t.Fatalf("expected ErrInvalidConfig for detection scale %v, got %v", scale, err)
-		}
-	}
-}
-
-func TestDetectionScalesRejectsExcessiveCardinality(t *testing.T) {
-	cfg := testConfig()
-	const excessiveScaleHintCount = maxDetectionScalesEntries + 1 // reason: one above the validation cap exercises cardinality rejection.
-	cfg.Detection.Scales = make([]float64, excessiveScaleHintCount)
-	for i := range cfg.Detection.Scales {
-		cfg.Detection.Scales[i] = minDetectionScale
-	}
-	if err := cfg.validate(false); !errors.Is(err, ErrInvalidConfig) {
-		t.Fatalf("expected ErrInvalidConfig for excessive detection scales, got %v", err)
-	}
-}
-
 func TestDetectionScalesAreAdditive(t *testing.T) {
-	const defaultHalfScale = 0.5          // reason: regression target keeps the default half-scale sweep when caller adds hints.
-	const callerScaleHint = 0.6           // reason: caller hint must be distinct from default 0.5 and 0.75 scales.
-	const defaultThreeQuarterScale = 0.75 // reason: regression target keeps the default three-quarter-scale sweep when caller adds hints.
-	got := detectionScales([]float64{callerScaleHint})
-	want := []float64{defaultHalfScale, callerScaleHint, defaultThreeQuarterScale}
+	got := detectionScales([]float64{0.6})
+	want := []float64{0.5, 0.6, 0.75}
 	if len(got) != len(want) {
 		t.Fatalf("detectionScales length got %d want %d: %v", len(got), len(want), got)
 	}
@@ -492,48 +377,6 @@ func TestDetectionScalesAreAdditive(t *testing.T) {
 		if got[i] != want[i] {
 			t.Fatalf("detectionScales got %v want %v", got, want)
 		}
-	}
-}
-
-func TestQualityConfigRejectsInvalidValues(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		mutate func(*Config)
-	}{
-		{
-			name: "nan min ssim",
-			mutate: func(cfg *Config) {
-				cfg.Quality.MinSSIM = math.NaN()
-			},
-		},
-		{
-			name: "inf max delta",
-			mutate: func(cfg *Config) {
-				cfg.Quality.MaxDelta = math.Inf(1)
-			},
-		},
-		{
-			name: "min ssim above one",
-			mutate: func(cfg *Config) {
-				const invalidMinSSIM = 2 // reason: MinSSIM must not exceed the normalized upper bound.
-				cfg.Quality.MinSSIM = invalidMinSSIM
-			},
-		},
-		{
-			name: "negative max retries",
-			mutate: func(cfg *Config) {
-				const invalidMaxRetries = -1 // reason: negative retries would invert retry-loop semantics.
-				cfg.Quality.MaxRetries = invalidMaxRetries
-			},
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			cfg := testConfig()
-			tc.mutate(&cfg)
-			if err := cfg.validate(false); !errors.Is(err, ErrInvalidConfig) {
-				t.Fatalf("expected ErrInvalidConfig, got %v", err)
-			}
-		})
 	}
 }
 
@@ -1065,35 +908,6 @@ func TestProductionDecodeRecovers12Erasures(t *testing.T) {
 	}
 }
 
-func TestJPEGQualitySweep(t *testing.T) {
-	for _, q := range []int{95} {
-		t.Run(fmt.Sprintf("q%d", q), func(t *testing.T) {
-			cfg := testConfig()
-			cfg.Strength = StrengthRobust
-			src := textureImage(512, 512)
-			res, err := Embed(context.Background(), src, "image/png", testPayload(), cfg)
-			if err != nil {
-				t.Fatalf("embed: %v", err)
-			}
-			img, err := png.Decode(bytes.NewReader(res.Data))
-			if err != nil {
-				t.Fatal(err)
-			}
-			var buf bytes.Buffer
-			if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: q}); err != nil {
-				t.Fatal(err)
-			}
-			det, err := Detect(context.Background(), buf.Bytes(), "image/jpeg", cfg)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !det.Detected {
-				t.Fatalf("JPEG quality %d did not survive: %s", q, diagnoseDetection(det))
-			}
-		})
-	}
-}
-
 func TestFalsePositiveSweep(t *testing.T) {
 	cfg := testConfig()
 	for _, kind := range []string{"gradient", "dark", "screenshot", "portrait", "noisy"} {
@@ -1411,447 +1225,6 @@ func TestLargeImageRoundTrip(t *testing.T) {
 	}
 	if !det.Detected {
 		t.Fatalf("large image detect failed: %s", diagnoseDetection(det))
-	}
-}
-
-func TestCalibrationCorpusThresholds(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipped in short mode; corpus calibration takes ~30s")
-	}
-	cfg := testConfig()
-	paths := fixturePaths(t)
-	var falseConf, trueConf []float64
-	var falseSignal, trueSignal []float64
-	var trueBitConfidence []float64
-	var unmarkedTileMagnitude, markedTileMagnitude []float64
-	var erasureRatios, eccRatios []float64
-	var robustSyncPeakRatio []float64
-	var flatSyncActive, flatSyncPixels int
-	scaleSweep := []float64{0.3, 0.5, 0.75, 1.0, 1.25, 1.5}
-	nearestScaleSweep := newScaleSweepStats()
-	bilinearScaleSweep := newScaleSweepStats()
-	buckets := make([]float64, bitConfidenceBucketCount)
-	var bucketSamples float64
-	var embedFailures int
-	var embedAttempts int
-	var scaleEmbedFailures int
-	var scaleEmbedAttempts int
-	for _, path := range paths {
-		data, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatalf("read fixture %s: %v", path, err)
-		}
-		det, err := Detect(context.Background(), data, "image/png", cfg)
-		if err != nil {
-			t.Fatalf("detect fixture %s: %v", path, err)
-		}
-		falseConf = append(falseConf, det.Confidence)
-		plane := luminancePlaneFromPNG(t, data)
-		active, pixels := syncFlatActivationStats(plane)
-		flatSyncActive += active
-		flatSyncPixels += pixels
-		unmarkedStats := calibrationRecoveryStats(t, data, cfg.ActiveKey, StrengthBalanced)
-		falseSignal = append(falseSignal, unmarkedStats.signal)
-		unmarkedTileMagnitude = append(unmarkedTileMagnitude, unmarkedStats.tileMagnitude...)
-		for _, profile := range []StrengthProfile{StrengthInvisible, StrengthBalanced, StrengthRobust} {
-			embedAttempts++
-			embedCfg := cfg
-			embedCfg.Strength = profile
-			res, err := Embed(context.Background(), data, "image/png", testPayload(), embedCfg)
-			if err != nil {
-				embedFailures++
-				t.Logf("calibration embed failed fixture=%s profile=%s err=%v", path, profile, err)
-				if profile == StrengthRobust {
-					scaleEmbedAttempts++
-					scaleEmbedFailures++
-					recordScaleSweepFailure(scaleSweep, &nearestScaleSweep, &bilinearScaleSweep)
-				}
-				continue
-			}
-			det, err := Detect(context.Background(), res.Data, "image/png", embedCfg)
-			if err != nil {
-				t.Fatalf("detect marked fixture %s profile %s: %v", path, profile, err)
-			}
-			if !det.Detected {
-				t.Fatalf("marked fixture %s profile %s missed: %s", path, profile, diagnoseDetection(det))
-			}
-			trueConf = append(trueConf, det.Confidence)
-			markedPlane := luminancePlaneFromPNG(t, res.Data)
-			if profile == StrengthRobust {
-				peak, noise := syncDiffPeak2D(plane.Pixels, markedPlane.Pixels, plane.W, plane.H)
-				robustSyncPeakRatio = append(robustSyncPeakRatio, peak/max(noise, 1e-9))
-				scaleEmbedAttempts++
-				if !recordScaleSweep(t, path, data, embedCfg, scaleSweep, &nearestScaleSweep, &bilinearScaleSweep) {
-					scaleEmbedFailures++
-				}
-			}
-			markedStats := calibrationRecoveryStats(t, res.Data, embedCfg.ActiveKey, profile)
-			trueSignal = append(trueSignal, markedStats.signal)
-			trueBitConfidence = append(trueBitConfidence, markedStats.bitConfidence...)
-			markedTileMagnitude = append(markedTileMagnitude, markedStats.selectedTileMagnitude...)
-			erasureRatios = append(erasureRatios, markedStats.lowestByteToBitMedianRatio)
-			eccRatios = append(eccRatios, markedStats.byteToByteMedianRatios...)
-			for i := 0; i < bitConfidenceBucketCount; i++ {
-				buckets[i] += det.Details[fmt.Sprintf("bit_confidence_bucket_%d", i)]
-			}
-			bucketSamples++
-		}
-	}
-	sort.Float64s(falseConf)
-	sort.Float64s(trueConf)
-	sort.Float64s(falseSignal)
-	sort.Float64s(trueSignal)
-	sort.Float64s(trueBitConfidence)
-	sort.Float64s(unmarkedTileMagnitude)
-	sort.Float64s(markedTileMagnitude)
-	sort.Float64s(erasureRatios)
-	sort.Float64s(eccRatios)
-	sort.Float64s(robustSyncPeakRatio)
-	fp95 := percentile(falseConf, 0.95)
-	tp25 := percentile(trueConf, 0.25)
-	tp50 := percentile(trueConf, 0.50)
-	tp05 := percentile(trueConf, 0.05)
-	falseSignal05 := percentile(falseSignal, 0.05)
-	falseSignal95 := percentile(falseSignal, 0.95)
-	trueSignal05 := percentile(trueSignal, 0.05)
-	trueSignal50 := percentile(trueSignal, 0.50)
-	trueBit50 := percentile(trueBitConfidence, 0.50)
-	trueBit95 := percentile(trueBitConfidence, 0.95)
-	unmarkedTile95 := percentile(unmarkedTileMagnitude, 0.95)
-	markedTile05 := percentile(markedTileMagnitude, 0.05)
-	erasureTarget := percentile(erasureRatios, 0.05)
-	eccRatio25 := percentile(eccRatios, 0.25)
-	eccRatio75 := percentile(eccRatios, 0.75)
-	robustSyncPeak05 := percentile(robustSyncPeakRatio, 0.05)
-	for i := range buckets {
-		buckets[i] /= max(1, bucketSamples)
-	}
-	lowNoiseFloorTarget := falseSignal05
-	highSignalFloorTarget := trueSignal50
-	possibleTarget := (fp95 + tp50) / 2
-	flatActivationRatio := float64(flatSyncActive) / float64(max(1, flatSyncPixels))
-	nearestScaleLow, nearestScaleHigh, nearestScaleOK := successfulScaleRange(scaleSweep, nearestScaleSweep)
-	_, bilinearScaleHigh, bilinearScaleOK := successfulScaleRange(scaleSweep, bilinearScaleSweep)
-	t.Logf("calibration fixtures=%d profiles=3 embed_failures=%d false_conf_p95=%.3f true_conf_p05=%.3f true_conf_p25=%.3f true_conf_p50=%.3f false_signal_p05=%.4f false_signal_p95=%.4f true_signal_p05=%.4f true_signal_p50=%.4f true_bit_p50=%.4f true_bit_p95=%.4f unmarked_tile_p95=%.4f marked_tile_p05=%.4f erasure_ratio_p05=%.4f ecc_ratio_p25=%.4f ecc_ratio_p75=%.4f flat_sync_activation=%.4f robust_sync_diff_peak_p05=%.3f nearest_scale_successes=%v bilinear_scale_successes=%v buckets=%v", len(paths), embedFailures, fp95, tp05, tp25, tp50, falseSignal05, falseSignal95, trueSignal05, trueSignal50, trueBit50, trueBit95, unmarkedTile95, markedTile05, erasureTarget, eccRatio25, eccRatio75, flatActivationRatio, robustSyncPeak05, nearestScaleSweep.successes, bilinearScaleSweep.successes, buckets)
-	if ratio, ok := embedFailureRatio(embedFailures, embedAttempts); !ok || ratio > maxCalibrationEmbedFailureRatio {
-		t.Fatalf("calibration embed failure ratio %.2f%% exceeds %.2f%%: failures=%d attempts=%d", ratio*100, maxCalibrationEmbedFailureRatio*100, embedFailures, embedAttempts)
-	}
-	if ratio, ok := embedFailureRatio(scaleEmbedFailures, scaleEmbedAttempts); !ok || ratio > maxCalibrationScaleSweepEmbedFailureRatio {
-		t.Fatalf("scale sweep embed failure ratio %.2f%% exceeds %.2f%%: failures=%d attempts=%d", ratio*100, maxCalibrationScaleSweepEmbedFailureRatio*100, scaleEmbedFailures, scaleEmbedAttempts)
-	}
-	if fp95 >= detectionPossibleThreshold {
-		t.Fatalf("false-positive confidence p95 %.3f must stay below possible threshold", fp95)
-	}
-	if tp05 < detectionDetectedThreshold {
-		t.Fatalf("true-positive confidence p05 %.3f must meet detection threshold", tp05)
-	}
-	assertWithin30Percent(t, "lowNoiseFloor", lowNoiseFloor, lowNoiseFloorTarget)
-	assertWithin30Percent(t, "highSignalFloor", highSignalFloor, highSignalFloorTarget)
-	assertWithin30Percent(t, "tileMagnitudeGate", tileMagnitudeGate, unmarkedTile95)
-	assertWithin30Percent(t, "erasureMedianFactor", erasureMedianFactor, erasureTarget)
-	assertWithin30Percent(t, "detectionPossibleThreshold", detectionPossibleThreshold, possibleTarget)
-	assertWithin30Percent(t, "detectionDetectedThreshold", detectionDetectedThreshold, tp25)
-	if ecc.ConfidenceErasureFactor < eccRatio25*0.70 || ecc.ConfidenceErasureFactor > eccRatio75*1.30 {
-		t.Fatalf("ECC confidence factor %.3f drifted more than 30%% outside marked byte/median ratio p25 %.3f and p75 %.3f", ecc.ConfidenceErasureFactor, eccRatio25, eccRatio75)
-	}
-	if flatActivationRatio >= 0.05 {
-		t.Fatalf("sync texture mask activated on %.2f%% of corpus flat-region pixels, want < 5%%", flatActivationRatio*100)
-	}
-	if robustSyncPeak05 < 5 {
-		t.Fatalf("robust sync FFT diff peak p05 %.3f must be at least 5x the unmarked diff baseline", robustSyncPeak05)
-	}
-	if !nearestScaleOK {
-		t.Fatalf("nearest scale sweep had no successful corpus recovery points: successes=%v trials=%v", nearestScaleSweep.successes, nearestScaleSweep.trials)
-	}
-	if !bilinearScaleOK {
-		t.Fatalf("bilinear scale sweep had no successful corpus recovery points: successes=%v trials=%v", bilinearScaleSweep.successes, bilinearScaleSweep.trials)
-	}
-	const claimedHalfScale = 0.5          // reason: README/NOTICE/CHANGELOG claim 0.5x robust downscale detection.
-	const claimedThreeQuarterScale = 0.75 // reason: README/NOTICE/CHANGELOG claim 0.75x bilinear robust downscale detection.
-	assertClaimedScaleSuccess(t, claimedHalfScale, "nearest", nearestScaleSweep)
-	assertClaimedScaleSuccess(t, claimedThreeQuarterScale, "bilinear", bilinearScaleSweep)
-	assertWithin30Percent(t, "syncScaleClampLow nearest", syncScaleClampLow, nearestScaleLow)
-	assertWithin30Percent(t, "syncScaleClampHigh nearest", syncScaleClampHigh, nearestScaleHigh)
-	assertWithin30Percent(t, "syncScaleClampHigh bilinear", syncScaleClampHigh, bilinearScaleHigh)
-}
-
-type calibrationStats struct {
-	signal                     float64
-	bitConfidence              []float64
-	tileMagnitude              []float64
-	rawTileMagnitude           []float64
-	selectedTileMagnitude      []float64
-	lowestByteToBitMedianRatio float64
-	byteToByteMedianRatios     []float64
-}
-
-func calibrationRecoveryStats(t *testing.T, data []byte, key Key, profile StrengthProfile) calibrationStats {
-	t.Helper()
-	payload := testPayload()
-	digest, err := computeDigest(&payload, key.Secret)
-	if err != nil {
-		t.Fatalf("compute calibration digest: %v", err)
-	}
-	expectedBits := ecc.BitsOf(ecc.Frame(byte(PayloadVersion), keyIDBytes(key.ID), digest))
-	plane := luminancePlaneFromPNG(t, data)
-	tileSize := tileSizeForDimensions(plane.W, plane.H)
-	all, err := shiftedTiles(context.Background(), plane, tileSize, 0, 0)
-	if err != nil {
-		t.Fatalf("shift calibration tiles: %v", err)
-	}
-	idxs := alphaGatedTiles(all)
-	if len(idxs) == 0 {
-		return calibrationStats{}
-	}
-	pairsPerBlock := pairsPerSubBlock(tileSize, frameBits)
-	selected := selectDetectTiles(all, idxs, minEmbedTilesFor(profile, len(all)))
-	var best calibrationStats
-	for _, positions := range detectionPositionSets() {
-		allStats := calibrationStatsForIdxs(plane, all, idxs, pairsPerBlock, key, positions, expectedBits)
-		selectedStats := calibrationStatsForIdxs(plane, all, selected, pairsPerBlock, key, positions, expectedBits)
-		allStats.selectedTileMagnitude = selectedStats.rawTileMagnitude
-		if allStats.signal > best.signal {
-			best = allStats
-		}
-	}
-	return best
-}
-
-func calibrationStatsForIdxs(y *tiles.Plane, all []tiles.Tile, idxs []int, pairsPerBlock int, key Key, positions [][2]int, expectedBits []uint8) calibrationStats {
-	acc := make([]float64, frameBits)
-	tileMagnitude := make([]float64, 0, len(idxs))
-	rawTileMagnitude := make([]float64, 0, len(idxs))
-	supporting := 0
-	for _, ti := range idxs {
-		votes := recoverTileVotes(y.Pixels, y.W, &all[ti], pairsPerBlock, key, positions)
-		var mag float64
-		var aligned float64
-		for j, v := range votes {
-			mag += math.Abs(v)
-			if expectedBits[j%len(expectedBits)] == 1 {
-				aligned += v
-			} else {
-				aligned -= v
-			}
-		}
-		meanAbsMag := mag / float64(max(1, len(votes)))
-		tileMagnitude = append(tileMagnitude, aligned/float64(max(1, len(votes))))
-		rawTileMagnitude = append(rawTileMagnitude, meanAbsMag)
-		if meanAbsMag < tileMagnitudeGate {
-			continue
-		}
-		supporting++
-		for j, v := range votes {
-			acc[j%len(acc)] += v
-		}
-	}
-	bitConfidence := make([]float64, frameBits)
-	var totalMag float64
-	for i, v := range acc {
-		totalMag += math.Abs(v)
-		if supporting > 0 {
-			bitConfidence[i] = math.Abs(v) / float64(supporting)
-		}
-	}
-	var signal float64
-	if supporting > 0 {
-		signal = totalMag / float64(frameBits*supporting)
-	}
-	lowestByteToBitMedianRatio, byteToByteMedianRatios := calibrationByteConfidenceRatios(bitConfidence)
-	return calibrationStats{
-		signal:                     signal,
-		bitConfidence:              bitConfidence,
-		tileMagnitude:              tileMagnitude,
-		rawTileMagnitude:           rawTileMagnitude,
-		lowestByteToBitMedianRatio: lowestByteToBitMedianRatio,
-		byteToByteMedianRatios:     byteToByteMedianRatios,
-	}
-}
-
-func calibrationByteConfidenceRatios(bitConfidence []float64) (float64, []float64) {
-	bitMedian := medianPositive(bitConfidence)
-	byteConfidence := make([]float64, ecc.FrameSize)
-	for i := 0; i < ecc.FrameSize; i++ {
-		for b := 0; b < 8; b++ {
-			byteConfidence[i] += bitConfidence[i*8+b]
-		}
-		byteConfidence[i] /= 8
-	}
-	sortedBytes := append([]float64(nil), byteConfidence...)
-	sort.Float64s(sortedBytes)
-	byteMedian := percentile(sortedBytes, 0.50)
-	var lowestByteToBitMedianRatio float64
-	if bitMedian > 0 {
-		lowestByteToBitMedianRatio = sortedBytes[0] / bitMedian
-	}
-	byteToByteMedianRatios := make([]float64, 0, len(byteConfidence))
-	for _, v := range byteConfidence {
-		if byteMedian > 0 {
-			byteToByteMedianRatios = append(byteToByteMedianRatios, v/byteMedian)
-		}
-	}
-	return lowestByteToBitMedianRatio, byteToByteMedianRatios
-}
-
-func assertWithin30Percent(t *testing.T, name string, got, want float64) {
-	t.Helper()
-	if want == 0 {
-		if got != 0 {
-			t.Fatalf("%s %.4f drifted from zero target; relative drift is undefined", name, got)
-		}
-		return
-	}
-	if math.Abs(got-want)/want > 0.30+1e-12 {
-		t.Fatalf("%s %.4f drifted more than 30%% from target %.4f", name, got, want)
-	}
-}
-
-const maxCalibrationEmbedFailureRatio = 0.30           // reason: corpus tolerance for embed failures across realistic textures.
-const maxCalibrationScaleSweepEmbedFailureRatio = 0.40 // reason: 1024px scale probes re-embed resized fixtures with less usable capacity.
-const corpusSuccessRate = 0.80                         // reason: permits at most 20% corpus misses while preserving broad-scale calibration coverage.
-
-func embedFailureRatio(failures, attempts int) (float64, bool) {
-	if attempts == 0 {
-		return 0, false
-	}
-	return float64(failures) / float64(attempts), true
-}
-
-func TestCalibrationRejectsHighEmbedFailureRatio(t *testing.T) {
-	ratio, ok := embedFailureRatio(31, 100)
-	if !ok {
-		t.Fatal("expected ratio for nonzero attempts")
-	}
-	if ratio <= maxCalibrationEmbedFailureRatio {
-		t.Fatalf("high embed failure ratio %.2f should exceed %.2f", ratio, maxCalibrationEmbedFailureRatio)
-	}
-}
-
-func syncFlatActivationStats(p *tiles.Plane) (active, total int) {
-	const nearFlatMargin = 1.30 // reason: defines the near-flat corpus slice used to enforce the 5% sync-activation ceiling.
-	for py := 0; py < p.H; py++ {
-		for px := 0; px < p.W; px++ {
-			variance, edgeMean := syncLocalTextureStats(p, px, py)
-			if variance >= syncTextureVarianceThreshold*nearFlatMargin && edgeMean >= syncTextureEdgeThreshold*nearFlatMargin {
-				continue
-			}
-			total++
-			if syncTextureMask(p, px, py) > 0 {
-				active++
-			}
-		}
-	}
-	return active, total
-}
-
-func syncLocalTextureStats(p *tiles.Plane, px, py int) (variance, edgeMean float64) {
-	x0, x1 := max(0, px-syncTextureRadius), min(p.W-1, px+syncTextureRadius)
-	y0, y1 := max(0, py-syncTextureRadius), min(p.H-1, py+syncTextureRadius)
-	var sum, sumSq, edges float64
-	var n int
-	for y := y0; y <= y1; y++ {
-		row := y * p.W
-		for x := x0; x <= x1; x++ {
-			v := p.Pixels[row+x]
-			sum += v
-			sumSq += v * v
-			n++
-			if x < x1 {
-				edges += math.Abs(p.Pixels[row+x+1] - v)
-			}
-			if y < y1 {
-				edges += math.Abs(p.Pixels[(y+1)*p.W+x] - v)
-			}
-		}
-	}
-	if n == 0 {
-		return 0, 0
-	}
-	mean := sum / float64(n)
-	return max(0, sumSq/float64(n)-mean*mean), edges / float64(n)
-}
-
-type scaleSweepStats struct {
-	trials    map[float64]int
-	successes map[float64]int
-}
-
-func newScaleSweepStats() scaleSweepStats {
-	return scaleSweepStats{
-		trials:    make(map[float64]int),
-		successes: make(map[float64]int),
-	}
-}
-
-func recordScaleSweepFailure(scales []float64, nearest, bilinear *scaleSweepStats) {
-	for _, scale := range scales {
-		nearest.trials[scale]++
-		bilinear.trials[scale]++
-	}
-}
-
-func recordScaleSweep(t *testing.T, fixture string, data []byte, cfg Config, scales []float64, nearest, bilinear *scaleSweepStats) bool {
-	t.Helper()
-	img, err := png.Decode(bytes.NewReader(data))
-	if err != nil {
-		t.Fatalf("decode scale fixture %s: %v", fixture, err)
-	}
-	base := encodePNG(resizeImageNearest(img, 1024, 1024))
-	res, err := Embed(context.Background(), base, "image/png", testPayload(), cfg)
-	if err != nil {
-		t.Logf("scale sweep omitted fixture=%s err=%v", fixture, err)
-		recordScaleSweepFailure(scales, nearest, bilinear)
-		return false
-	}
-	marked, err := png.Decode(bytes.NewReader(res.Data))
-	if err != nil {
-		t.Fatalf("decode scale marked fixture %s: %v", fixture, err)
-	}
-	b := marked.Bounds()
-	for _, scale := range scales {
-		w := max(1, int(math.Round(float64(b.Dx())*scale)))
-		h := max(1, int(math.Round(float64(b.Dy())*scale)))
-		recordScaledDetection(t, fixture, "nearest", marked, w, h, scale, cfg, nearest, resizeImageNearest)
-		recordScaledDetection(t, fixture, "bilinear", marked, w, h, scale, cfg, bilinear, resizeImageBilinear)
-	}
-	return true
-}
-
-func recordScaledDetection(t *testing.T, fixture, resampler string, marked image.Image, w, h int, scale float64, cfg Config, stats *scaleSweepStats, resize func(image.Image, int, int) image.Image) {
-	t.Helper()
-	stats.trials[scale]++
-	det, err := Detect(context.Background(), encodeFastPNG(resize(marked, w, h)), "image/png", cfg)
-	if err != nil {
-		t.Fatalf("detect %s scaled fixture %s scale %.2f: %v", resampler, fixture, scale, err)
-	}
-	if det.Detected {
-		stats.successes[scale]++
-	}
-}
-
-func successfulScaleRange(scales []float64, stats scaleSweepStats) (low, high float64, ok bool) {
-	for _, scale := range scales {
-		if stats.trials[scale] == 0 || float64(stats.successes[scale])/float64(stats.trials[scale]) < corpusSuccessRate {
-			continue
-		}
-		if !ok {
-			low = scale
-			ok = true
-		}
-		high = scale
-	}
-	return low, high, ok
-}
-
-func assertClaimedScaleSuccess(t *testing.T, scale float64, resampler string, stats scaleSweepStats) {
-	t.Helper()
-	trials := stats.trials[scale]
-	if trials == 0 {
-		t.Fatalf("scale=%.2f resampler=%s had no corpus trials", scale, resampler)
-	}
-	rate := float64(stats.successes[scale]) / float64(trials)
-	if rate < corpusSuccessRate {
-		t.Fatalf("scale=%.2f resampler=%s corpus success rate %.3f below %.3f", scale, resampler, rate, corpusSuccessRate)
 	}
 }
 

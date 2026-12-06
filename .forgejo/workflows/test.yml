@@ -1,0 +1,48 @@
+name: Tests
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    container:
+      image: catthehacker/ubuntu:act-latest@sha256:c58e2b364da03b0c804c7d660f2ecbedf2f221a382b9baa0b344b0144780ff43
+    env:
+      RUNNER_TOOL_CACHE: /toolcache
+      TZ: UTC
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Verify dependencies
+        run: go mod verify
+
+      - name: Run go vet
+        run: go vet -mod=readonly ./...
+
+      - name: Build
+        run: go build -mod=readonly ./...
+
+      - name: Run short tests (PR)
+        if: github.event_name == 'pull_request'
+        run: go test -mod=readonly -short ./...
+
+      - name: Run full tests (main/tags)
+        if: github.event_name != 'pull_request'
+        run: go test -mod=readonly ./...
